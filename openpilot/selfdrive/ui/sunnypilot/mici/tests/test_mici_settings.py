@@ -129,6 +129,27 @@ class TestMultiParamValueMapping:
     assert w.value == ALC_LABELS[AutoLaneChangeMode.OFF]
     assert params.get("AutoLaneChangeTimer") == AutoLaneChangeMode.OFF
 
+  def test_tap_stores_enum_values_as_plain_ints(self, params):
+    """The speed limit source maps its options to Policy members. Params.put rejects an enum
+    member by type, and that TypeError took the whole UI down on the first tap."""
+    from openpilot.selfdrive.ui.sunnypilot.mici.layouts.cruise import SL_SOURCE_LABELS
+    from openpilot.selfdrive.ui.sunnypilot.mici.widgets.button import BigMultiParamToggleSP
+    from openpilot.system.ui.lib.application import MousePos
+
+    policies = list(SL_SOURCE_LABELS)
+    params.put("SpeedLimitPolicy", int(policies[0]), block=True)
+    w = BigMultiParamToggleSP("t", "SpeedLimitPolicy", list(SL_SOURCE_LABELS.values()), values=policies)
+    w.refresh()
+
+    # one full lap: every option is stored once, ending back on the first
+    for expected in policies[1:] + policies[:1]:
+      w._handle_mouse_release(MousePos(0, 0))
+
+      stored = params.get("SpeedLimitPolicy")
+      assert type(stored) is int
+      assert stored == expected
+      assert w.value == SL_SOURCE_LABELS[expected]
+
   def test_blocked_option_is_skipped(self, params):
     """Speed limit assist needs ICBM: while engaged with ICBM off a tap steps over it."""
     from openpilot.selfdrive.ui.sunnypilot.mici.layouts.cruise import SL_MODE_ASSIST, SL_MODE_LABELS
