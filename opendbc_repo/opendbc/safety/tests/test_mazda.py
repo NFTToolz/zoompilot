@@ -450,6 +450,29 @@ class TestMazdaLongitudinalSafety(TestMazdaEpsSafety, common.LongitudinalAccelSa
     for bus in (0, 2):
       self.assertFalse(self._tx(common.make_msg(bus, 0x499, 8, bytes.fromhex("0098400100000000"))))
 
+  def test_tk80_radar_static_allowed(self):
+    # the 2016-20 CX-9's own static capture (TK80-67XK2-F); like the G46L it sends no tracks
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for bus in (0, 2):
+        self.assertTrue(self._tx(common.make_msg(bus, 0x499, 8, bytes.fromhex("00a8c00000000000"))))
+
+    # every byte is pinned: one bit off in any of them is not the capture
+    self.safety.set_controls_allowed(True)
+    capture = bytes.fromhex("00a8c00000000000")
+    for i in range(8):
+      for bit in range(8):
+        flipped = capture[:i] + bytes([capture[i] ^ (1 << bit)]) + capture[i + 1:]
+        if flipped.hex() in ("0008c00000000000", "0098400000000000"):
+          continue
+        for bus in (0, 2):
+          self.assertFalse(self._tx(common.make_msg(bus, 0x499, 8, flipped)), flipped.hex())
+
+    # the capture belongs to 0x499 alone: it is not a track frame
+    for addr in range(0x361, 0x367):
+      for bus in (0, 2):
+        self.assertFalse(self._tx(common.make_msg(bus, addr, 8, capture)), f"{addr=:#x}")
+
   def test_unexpected_radar_tracks_blocked(self):
     bad_messages = {
       0x499: bytes.fromhex("0008c00100000000"),

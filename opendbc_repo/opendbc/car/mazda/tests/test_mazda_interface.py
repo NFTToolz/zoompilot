@@ -14,8 +14,8 @@ from opendbc.car.can_definitions import CanData
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda.fingerprints import FW_VERSIONS
 from opendbc.car.mazda.tests.conftest import CAM_LKAS, CAM_LANEINFO, car_interface, car_params, eps_fw, radar_fw
-from opendbc.car.mazda.values import CAR, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
-  MazdaFlags, MazdaSafetyFlags
+from opendbc.car.mazda.values import CAR, DBC, G46L_RADAR_FW, LEGACY_EPS_ALPHA_LONG_PLATFORMS, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, \
+  STEER_TO_ZERO_PLATFORMS, TK80_RADAR_FW, MazdaFlags, MazdaSafetyFlags
 
 Ecu = structs.CarParams.Ecu
 
@@ -33,6 +33,10 @@ MIN_STEER_SPEED_STOCK_EPS = LKAS_LIMITS.DISABLE_SPEED * CV.KPH_TO_MS
 # load-bearing — a longer test padding once masked an exact-match miss
 _g46l_stem = sorted(G46L_RADAR_FW)[0]
 G46L_FW = _g46l_stem + b'\x00' * (24 - len(_g46l_stem))
+_tk80_stem = sorted(TK80_RADAR_FW)[0]
+TK80_FW = _tk80_stem + b'\x00' * (24 - len(_tk80_stem))
+# the 2016-20 CX-9's own EPS: legacy firmware, the 45 kph floor
+STOCK_CX9_EPS_FW = b'K070-3210X-C-00' + b'\x00' * 9
 
 
 # (candidate, EPS firmware) -> (steer-to-zero, alpha long offered)
@@ -191,6 +195,89 @@ class TestForeignRadar:
     assert not CP.radarUnavailable
     assert CP.alphaLongitudinalAvailable
     assert not CP.flags & MazdaFlags.G46L_RADAR
+
+
+class TestTk80Radar:
+  """The 2016-20 CX-9's radar (TK80-67XK2-F), recorded on an Australian 2017 car.
+
+  Like the G46L it sends one fully static 0x499 frame and no 0x361-0x366 tracks, with its own
+  bytes, so alpha long needs its own replay. The CX-9 is also the one platform offered alpha
+  long on its stock EPS: an owner's choice, with lateral gone below the 45 kph floor.
+  """
+
+  def test_cx9_is_offered_alpha_long_on_its_stock_eps(self):
+    fw = eps_fw(STOCK_CX9_EPS_FW) + [radar_fw(TK80_FW)]
+    offered = car_params(CAR.MAZDA_CX9, car_fw=fw)
+    assert offered.alphaLongitudinalAvailable
+    assert not offered.openpilotLongitudinalControl
+    assert not offered.safetyConfigs[0].safetyParam & MazdaSafetyFlags.LONG.value
+
+    CP = car_params(CAR.MAZDA_CX9, car_fw=fw, alpha_long=True)
+    assert CP.alphaLongitudinalAvailable
+    assert CP.openpilotLongitudinalControl
+    assert CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.LONG.value
+    assert CP.flags & MazdaFlags.TK80_RADAR
+    assert CP.radarUnavailable
+    assert not CP.dashcamOnly
+
+  def test_the_stock_eps_keeps_its_floor_under_alpha_long(self):
+    # the exception lifts the offer, never the EPS's own limits
+    CP = car_params(CAR.MAZDA_CX9, car_fw=eps_fw(STOCK_CX9_EPS_FW) + [radar_fw(TK80_FW)], alpha_long=True)
+    assert CP.minSteerSpeed == pytest.approx(MIN_STEER_SPEED_STOCK_EPS)
+    assert CP.flags & MazdaFlags.LEGACY_FW_EPS
+    assert not CP.flags & MazdaFlags.STEER_TO_ZERO_EPS
+
+  def test_cx9_without_the_recorded_radar_keeps_the_gate(self):
+    # no radar answer, the unrecorded E revision, a radar listed nowhere: no replay exists
+    other = b'TK80-67XK2-E' + b'\x00' * 12
+    unknown = b'KK00-67X00-A' + b'\x00' * 12
+    for radar in ([], [radar_fw(other)], [radar_fw(unknown)]):
+      CP = car_params(CAR.MAZDA_CX9, car_fw=eps_fw(STOCK_CX9_EPS_FW) + radar, alpha_long=True)
+      assert not CP.alphaLongitudinalAvailable
+      assert not CP.openpilotLongitudinalControl
+      assert not CP.flags & MazdaFlags.TK80_RADAR
+
+  @pytest.mark.parametrize("candidate", [c for c in CAR if c not in LEGACY_EPS_ALPHA_LONG_PLATFORMS])
+  def test_the_stock_eps_exception_is_the_cx9s_alone(self, candidate):
+    # the same radar behind any other platform's stock EPS keeps the EPS gate
+    CP = car_params(candidate, car_fw=eps_fw(STOCK_CX5_EPS_FW) + [radar_fw(TK80_FW)], alpha_long=True)
+    assert not CP.alphaLongitudinalAvailable
+    assert not CP.openpilotLongitudinalControl
+    # the dialect follows the radar, whatever the platform claims
+    assert CP.flags & MazdaFlags.TK80_RADAR
+    assert CP.radarUnavailable
+
+  def test_cx9_with_the_swapped_eps_is_offered_through_the_eps(self):
+    CP = car_params(CAR.MAZDA_CX9, car_fw=eps_fw(SWAPPED_EPS_FW) + [radar_fw(TK80_FW)], alpha_long=True)
+    assert CP.openpilotLongitudinalControl
+    assert CP.flags & MazdaFlags.STEER_TO_ZERO_EPS
+    assert CP.flags & MazdaFlags.TK80_RADAR
+
+  def test_only_the_cx9_is_excepted(self):
+    assert LEGACY_EPS_ALPHA_LONG_PLATFORMS == frozenset({CAR.MAZDA_CX9})
+
+  def test_the_recorded_radar_is_a_listed_cx9_radar(self):
+    assert TK80_FW in FW_VERSIONS[CAR.MAZDA_CX9][(Ecu.fwdRadar, 0x764, None)]
+    assert STOCK_CX9_EPS_FW in FW_VERSIONS[CAR.MAZDA_CX9][(Ecu.eps, 0x730, None)]
+    assert STOCK_CX9_EPS_FW not in STEER_TO_ZERO_EPS_FW
+
+  def test_tk80_flag_bit_is_unshared(self):
+    sharers = [m.name for m in MazdaFlags if m.value & MazdaFlags.TK80_RADAR and bin(m.value).count('1') == 1]
+    assert sharers == ['TK80_RADAR']
+    assert not MazdaFlags.TK80_RADAR & (MazdaFlags.G46L_RADAR | MazdaFlags.EPS_HW | MazdaFlags.HAS_BSM | MazdaFlags.GEN1)
+
+  def test_one_radar_dialect_at_most(self):
+    CP = car_params(CAR.MAZDA_CX5_2022, car_fw=[radar_fw(G46L_FW)])
+    assert not CP.flags & MazdaFlags.TK80_RADAR
+
+    # a contradictory fw list (two radar answers) resolves to the G46L alone, in either order:
+    # the controller sends one static frame and mazdacan refuses to pick between two
+    for fw in ([radar_fw(G46L_FW), radar_fw(TK80_FW)], [radar_fw(TK80_FW), radar_fw(G46L_FW)]):
+      both = car_params(CAR.MAZDA_CX9, car_fw=eps_fw(STOCK_CX9_EPS_FW) + fw, alpha_long=True)
+      assert both.flags & MazdaFlags.G46L_RADAR
+      assert not both.flags & MazdaFlags.TK80_RADAR
+      # and the CX-9's stock-EPS exception does not ride on the G46L
+      assert not both.alphaLongitudinalAvailable
 
 
 class TestCamLaneinfoLatch:

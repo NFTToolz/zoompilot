@@ -17,7 +17,8 @@ any of those states, fails here with the phase and the frame that moved.
 That scenario seeds CarState attributes directly. The full-stack scenarios below feed synthetic
 CAN through CarInterface.update and apply, and every frame through the panda's safety model, so
 carstate, the interface and mazda.h are pinned too, on each configuration the port treats
-differently: alpha long, stock long, the legacy-firmware EPS, the G46L radar, the TJA button
+differently: alpha long, stock long, the legacy-firmware EPS, the G46L radar, the CX-9's TK80
+radar on its stock EPS, the TJA button
 with the MADS white wheel.
 
 Regenerate the fixtures only for a deliberate behavior change:
@@ -41,7 +42,7 @@ from opendbc.car.mazda.radar_session import RADAR_UDS_STEP
 from opendbc.car.mazda.tests.conftest import (DBC_NAME, SESSION_DFLT_DAT, SESSION_PROG_DAT, TESTER_PRESENT_DAT, LongCtrlState,
                                               SendButtonState, VisualAlert, car_control, car_control_sp, car_controller, car_params,
                                               car_params_sp, eps_fw, mazda_car_state, radar_fw, set_car_state, split_inputs)
-from opendbc.car.mazda.values import CAR, G46L_RADAR_FW
+from opendbc.car.mazda.values import CAR, G46L_RADAR_FW, TK80_RADAR_FW
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP, MazdaSafetyFlagsSP
 
@@ -279,6 +280,8 @@ HBC_LANEINFO = bytes.fromhex("4221000000001040")   # BIT2: auto high beam armed
 SESSION_REPLIES = {0x01: bytes.fromhex("065001003201f400"), 0x02: bytes.fromhex("065002003201f400")}
 SWAPPED_EPS_FW = b'KSD5-3210X-C-00' + b'\x00' * 9
 G46L_FW = sorted(G46L_RADAR_FW)[0].ljust(24, b'\x00')
+TK80_FW = sorted(TK80_RADAR_FW)[0].ljust(24, b'\x00')
+STOCK_CX9_EPS_FW = b'K070-3210X-C-00' + b'\x00' * 9
 
 # what the car sends, with each message's period in 100 Hz frames
 PT_PERIODS = {"ENGINE_DATA": 1, "PEDALS": 1, "STEER_TORQUE": 1, "WHEEL_SPEEDS": 2, "STEER": 2, "STEER_RATE": 2,
@@ -535,6 +538,15 @@ G46L_DRIVE = _takeover(100) + [
    lambda i, sim: {"v": _ramp(sim.state["v"], 0.05, 6.)}),
 ]
 
+# The 2016-20 CX-9 on its stock EPS: speed control carries on under the 45 kph floor, steering does not.
+TK80_DRIVE = _takeover(100) + [
+  ("follow_below_the_floor", 150, dict(ENGAGED_LONG, lat_active=False, lkas_block=True, lead_visible=True, lead_d_rel=20., accel=0.8),
+   lambda i, sim: {"v": _ramp(sim.state["v"], 0.05, 6.)}),
+  ("follow_above_the_floor", 200, dict(ENGAGED_LONG, lat_active=False, lead_visible=True, lead_d_rel=30., accel=0.3),
+   lambda i, sim: {"v": _ramp(sim.state["v"], 0.2, 60. * CV.KPH_TO_MS), "lkas_block": i < 100,
+                   **({"lat_active": True, "torque": 0.2} if i >= 120 else {})}),
+]
+
 TJA_MADS_DRIVE = [
   ("cruising_mads_off", 50, dict(gear=D, brake=False, v=15.), None),
   # the press arms MRCC in the body; the controller undoes it with the wheel's master press
@@ -552,6 +564,8 @@ STACK_CONFIGS = {
   "legacy_eps_cx9_2021": (lambda: stack_interface(CAR.MAZDA_CX9_2021), LEGACY_EPS_DRIVE, False),
   "g46l_cx5_ke_swapped_eps": (lambda: stack_interface(CAR.MAZDA_CX5_KE, alpha_long=True,
                                                       car_fw=eps_fw(SWAPPED_EPS_FW) + [radar_fw(G46L_FW)]), G46L_DRIVE, False),
+  "tk80_cx9_stock_eps": (lambda: stack_interface(CAR.MAZDA_CX9, alpha_long=True,
+                                                 car_fw=eps_fw(STOCK_CX9_EPS_FW) + [radar_fw(TK80_FW)]), TK80_DRIVE, False),
   "tja_mads_cx5_2022": (lambda: stack_interface(CAR.MAZDA_CX5_2022, tja_button=True), TJA_MADS_DRIVE, True),
 }
 
@@ -609,6 +623,22 @@ def test_stack_reaches_every_state():
   # the G46L dialect: its static frame on both buses, no tracks
   g46l = phase("g46l_cx5_ke_swapped_eps", "follow")
   assert sent(g46l, 0x499) and sent(g46l, 0x499, bus=2) and not sent(g46l, 0x361)
+  # the CX-9's TK80 dialect on its stock EPS: the takeover, its own static frame and nothing else of
+  # the radar's, every one let through by the panda; engaged speed control under the steering floor
+  tk80 = "tk80_cx9_stock_eps"
+  assert sent(phase(tk80, "camera_settled"), 0x764)
+  assert cs(phase(tk80, "radar_takeover"), "stockEcu")[-1] == "ready"
+  below, above = phase(tk80, "follow_below_the_floor"), phase(tk80, "follow_above_the_floor")
+  for recs in (below, above):
+    for bus in (0, 2):
+      assert set(sent(recs, 0x499, bus=bus)) == {bytes.fromhex("00a8c00000000000")}
+      assert not sent(recs, 0x499, allowed=False, bus=bus)
+      assert not any(sent(recs, addr, bus=bus) or sent(recs, addr, allowed=False, bus=bus) for addr in range(0x361, 0x367))
+  assert any(d[4] & 0x02 for d in sent(below, 0x21b))  # ACC_ACTIVE
+  assert not sent(below, 0x21b, allowed=False)
+  assert any(cs(below, "lowSpeedAlert"))
+  assert not any(r["torque_can"] for r in below)
+  assert any(r["torque_can"] for r in above) and not cs(above, "lowSpeedAlert")[-1]
   # TJA: the MRCC undo press, the white wheel on the wire, the panda's lateral from the button
   tja = "tja_mads_cx5_2022"
   assert any(d[:3] == b"\x00\x81\xfe" for d in sent(phase(tja, "tja_press_arms_mrcc"), 0x9d))

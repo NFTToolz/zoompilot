@@ -173,3 +173,15 @@ def test_radar_frames_stamp_only_the_counter():
 def test_g46l_radar_frames_are_the_static_capture_alone():
   frames = mazdacan.create_radar_frames(0, 15, g46l=True)
   assert [(f.address, f.dat.hex(), f.src) for f in frames] == [(0x499, "0098400000000000", 0)]
+
+
+def test_tk80_radar_frames_are_the_static_capture_alone():
+  # recorded on a 2017 CX-9 (TK80-67XK2-F): 0x499 at 10 Hz, never changing, and no tracks
+  for bus in (0, 2):
+    frames = mazdacan.create_radar_frames(bus, 15, tk80=True)
+    assert [(f.address, f.dat.hex(), f.src) for f in frames] == [(0x499, "00a8c00000000000", bus)]
+
+
+def test_one_radar_dialect_per_call():
+  with pytest.raises(ValueError):
+    mazdacan.create_radar_frames(0, 0, g46l=True, tk80=True)

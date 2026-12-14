@@ -17,6 +17,10 @@ RADAR_TRACK_MSGS = {
 # all; fully static — no counter, no checksum.
 G46L_RADAR_STATIC_MSG = (0x499, bytes.fromhex("0098400000000000"))
 
+# The 2016-20 CX-9's radar (TK80-67XK2-F) likewise: this one frame at 10 Hz, fully static, and no
+# track messages on either bus (207 frames over 20 s of an Australian 2017 car, ignition on, parked).
+TK80_RADAR_STATIC_MSG = (0x499, bytes.fromhex("00a8c00000000000"))
+
 
 def crz_info_checksum(dat: bytes) -> int:
   # Invert the sum of the first seven bytes, excluding STOPPING and RESUME_UNLATCHING.
@@ -74,9 +78,13 @@ def create_crz_ctrl(packer, bus, long_active, acc_available, gap_setting, acc_ac
   return packer.make_can_msg("CRZ_CTRL", bus, values)
 
 
-def create_radar_frames(bus, counter, g46l=False):
+def create_radar_frames(bus, counter, g46l=False, tk80=False):
+  if g46l and tk80:
+    raise ValueError("a car carries one radar: G46L and TK80 dialects are exclusive")
   if g46l:
     return [CanData(G46L_RADAR_STATIC_MSG[0], G46L_RADAR_STATIC_MSG[1], bus)]
+  if tk80:
+    return [CanData(TK80_RADAR_STATIC_MSG[0], TK80_RADAR_STATIC_MSG[1], bus)]
   frames = [CanData(RADAR_STATIC_MSG[0], RADAR_STATIC_MSG[1], bus)]
   for addr, dat in RADAR_TRACK_MSGS.items():
     frames.append(CanData(addr, dat[:7] + bytes([(dat[7] & 0xf0) | (counter % 16)]), bus))

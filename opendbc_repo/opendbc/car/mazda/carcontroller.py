@@ -72,6 +72,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                                           STEER_DRIVER_FACTOR=self.params.STEER_DRIVER_FACTOR,
                                           STEER_DRIVER_MULTIPLIER=self.params.STEER_DRIVER_MULTIPLIER)
     self.g46l = bool(CP.flags & MazdaFlags.G46L_RADAR)
+    self.tk80 = bool(CP.flags & MazdaFlags.TK80_RADAR)
     self.apply_torque_last = 0
     # the torque the last request commands, settled: the slew's reference. Faded only while the
     # request is making up the fade-in, so a block's fade-out never shrinks the command itself.
@@ -271,7 +272,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     if radar_master and self.frame % CarControllerParams.RADAR_STEP == 0:
       for bus in LONG_BUSES:
-        can_sends.extend(mazdacan.create_radar_frames(bus, self.radar_counter, g46l=self.g46l))
+        can_sends.extend(mazdacan.create_radar_frames(bus, self.radar_counter, g46l=self.g46l, tk80=self.tk80))
       self.radar_counter += 1
 
     if radar_master and self.frame % CarControllerParams.LONG_STEP == 0:

@@ -191,7 +191,7 @@ class MazdaFlags(IntFlag):
   STEER_TO_ZERO_EPS = 2
   # Every other gen1 Mazda EPS: the same hardware on firmware that keeps the 45 kph floor. Same
   # envelope and tune; the floor, the start-up hold, the refusal alert and alpha long stay with
-  # steer-to-zero.
+  # steer-to-zero (alpha long with the one exception in LEGACY_EPS_ALPHA_LONG_PLATFORMS).
   LEGACY_FW_EPS = 4
   # Everything keyed on the measured hardware rather than on what the firmware permits.
   EPS_HW = STEER_TO_ZERO_EPS | LEGACY_FW_EPS
@@ -202,6 +202,9 @@ class MazdaFlags(IntFlag):
   # Blind spot frame 0x477 present. 16 was the moving radar takeover until 2026-10: do not reuse
   # it, older logs carry it.
   HAS_BSM = 32
+
+  # The 2016-20 CX-9 radar's dialect bit; see TK80_RADAR_FW below.
+  TK80_RADAR = 64
 
 
 class MazdaSafetyFlags(IntFlag):
@@ -307,6 +310,18 @@ STEER_TO_ZERO_PLATFORMS = frozenset({CAR.MAZDA_CX5_2022, CAR.MAZDA_CX8_2023})
 G46L_RADAR_FW = {
   b'G46L-67XA1-C',
 }
+
+# The 2016-20 CX-9's radar as recorded on an Australian 2017 car: no tracks on bus 0 or 2, one
+# static frame of its own (docs/zoompilot/mazda-longitudinal.md). Only the recorded revision is
+# listed; the E revision's frame is unseen. Stored unpadded and matched with nulls stripped.
+TK80_RADAR_FW = {
+  b'TK80-67XK2-F',
+}
+
+# Platforms offered alpha long on their stock legacy-firmware EPS. Lateral still stops below the
+# 45 kph floor there, so speed control down to a stop runs with the driver steering: an owner's
+# choice on the one platform it was asked for, not a default.
+LEGACY_EPS_ALPHA_LONG_PLATFORMS = frozenset({CAR.MAZDA_CX9})
 
 
 class Buttons:

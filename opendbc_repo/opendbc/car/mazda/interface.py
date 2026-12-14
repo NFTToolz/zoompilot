@@ -6,8 +6,8 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.radar_interface import RadarInterface
-from opendbc.car.mazda.values import DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
-  TORQUE_TUNES, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
+from opendbc.car.mazda.values import DBC, G46L_RADAR_FW, LEGACY_EPS_ALPHA_LONG_PLATFORMS, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, \
+  STEER_TO_ZERO_PLATFORMS, TK80_RADAR_FW, TORQUE_TUNES, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
 from opendbc.car.vin import Vin, is_valid_vin
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
@@ -43,7 +43,12 @@ class CarInterface(CarInterfaceBase):
     g46l_radar = any(fw.ecu == 'fwdRadar' and fw.fwVersion.rstrip(b'\x00') in G46L_RADAR_FW for fw in car_fw)
     if g46l_radar:
       ret.flags |= MazdaFlags.G46L_RADAR.value
-    ret.radarUnavailable = Bus.radar not in DBC[candidate] or g46l_radar
+    # The 2016-20 CX-9's TK80 is recorded doing the same: one static frame of its own, no tracks.
+    # A car carries one radar, so the G46L's answer wins a contradictory fw list.
+    tk80_radar = not g46l_radar and any(fw.ecu == 'fwdRadar' and fw.fwVersion.rstrip(b'\x00') in TK80_RADAR_FW for fw in car_fw)
+    if tk80_radar:
+      ret.flags |= MazdaFlags.TK80_RADAR.value
+    ret.radarUnavailable = Bus.radar not in DBC[candidate] or g46l_radar or tk80_radar
 
     # Every gen1 Mazda EPS is the same hardware; only the firmware differs. Steer-to-zero follows
     # the EPS firmware, so a donor-EPS swap carries it and older firmware in a 2022 body loses it.
@@ -62,10 +67,14 @@ class CarInterface(CarInterfaceBase):
 
     # Alpha-long silences the radar and stands in for it, so it needs the radar's dialect,
     # not its tracks: offer it wherever the platform's radar speaks the 2022 family dialect
-    # (its DBC claims a radar bus) or the detected radar is the G46L whose own replay exists.
+    # (its DBC claims a radar bus) or the detected radar is the G46L or the TK80, whose own
+    # replays exist.
     # The EPS gate stays: a stock older EPS cuts lateral below 45 kph, so stop-and-go would
-    # run unsteered.
-    ret.alphaLongitudinalAvailable = steer_to_zero and (Bus.radar in DBC[candidate] or g46l_radar)
+    # run unsteered. LEGACY_EPS_ALPHA_LONG_PLATFORMS is the owner-chosen exception, and only
+    # behind the radar recorded on that platform.
+    radar_dialect_known = Bus.radar in DBC[candidate] or g46l_radar or tk80_radar
+    legacy_eps_exception = tk80_radar and candidate in LEGACY_EPS_ALPHA_LONG_PLATFORMS
+    ret.alphaLongitudinalAvailable = (steer_to_zero or legacy_eps_exception) and radar_dialect_known
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
     if ret.openpilotLongitudinalControl:
       ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.LONG.value
@@ -77,7 +86,8 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalActuatorDelay = 0.5
 
     carlog.debug({"event": "mazdaRadarVerdict", "radarUnavailable": ret.radarUnavailable,
-                  "platformClaim": Bus.radar in DBC[candidate], "g46lRadar": g46l_radar, "steerToZeroEps": steer_to_zero})
+                  "platformClaim": Bus.radar in DBC[candidate], "g46lRadar": g46l_radar, "tk80Radar": tk80_radar,
+                  "steerToZeroEps": steer_to_zero, "legacyEpsException": legacy_eps_exception})
 
     if 0x477 in fingerprint[0]:
       ret.flags |= MazdaFlags.HAS_BSM.value

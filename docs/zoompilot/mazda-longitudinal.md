@@ -771,9 +771,22 @@ long is offered on it because its own capture exists, and the controller sends t
 in place of the 2022 family's static and track frames. The firmware string is stored unpadded
 and matched with nulls stripped, so UDS padding cannot break the match.
 
+The 2016-20 CX-9's own radar, TK80-67XK2-F (`TK80_RADAR_FW`, `MazdaFlags.TK80_RADAR`), is the
+third dialect. A listen-only recording of an Australian 2017 CX-9 (2026-12-14, parked, ignition
+on, 20 s) shows CRZ_INFO and CRZ_CTRL at 50 Hz, 0x499 at 10 Hz as the fixed bytes
+`00a8c00000000000`, and no 0x361 to 0x366 on bus 0 or bus 2. The idle CRZ_INFO and CRZ_CTRL
+frames are byte-identical to what `create_acc_command` and `create_crz_ctrl` build, so only the
+static frame differs: the controller sends `TK80_RADAR_STATIC_MSG` alone, and mazda.h admits it
+as a third 0x499 capture. Only the F revision is listed; the E revision's frame is unseen.
+
+Not yet shown on this radar: that it acknowledges the programming session and stays silent on
+tester-present, that the body accepts the stand-in frames once it is silent, and what a 2017
+body does with a stop (its EPB frame and hold state are unread). The first engagement is a
+parked test.
+
 ## Alpha-long availability rule
 
-Alpha long follows the EPS, not the model: it needs an EPS that can hold the wheel through a
+Alpha long follows the EPS, not the model, with the one exception below: it needs an EPS that can hold the wheel through a
 stop, so any Mazda carrying the 2022 CX-5 EPS (`MazdaFlags.STEER_TO_ZERO_EPS`) with a radar bus
 may try it. A stock older EPS cuts lateral below 45 kph, so stop-and-go would run unsteered. The
 CX-5 2022 is the car every engaged-mode constant was measured on. The CX-9 2021 was checked to
@@ -782,6 +795,14 @@ radar UDS at 0x764, same FSC camera firmware GSH7-67XK2-U); the other GEN1 platf
 DBC and are assumed to. Note that a stock CX-9 2021 carries EPS firmware TC3M-3210X-A-00, which is
 not in `STEER_TO_ZERO_EPS_FW`, so under the EPS-keyed rule only a CX-9 with the swapped 2022 CX-5
 EPS is offered alpha long (see mazda-fingerprinting.md).
+
+One exception, `LEGACY_EPS_ALPHA_LONG_PLATFORMS`: the 2016-20 CX-9 is offered alpha long on its
+stock EPS when its radar is the recorded TK80. It is an owner's choice, not a default. Lateral
+still ends below 45 kph and returns above 52 (`minSteerSpeed`, `LKAS_LIMITS`), so anything under
+that speed, a stop included, is speed control with the driver steering. The low-speed alert
+(`belowSteerSpeed`) is a warning only and shows through every such stretch; it does not disengage. The same radar behind any other
+platform's stock EPS keeps the gate, and a CX-9 whose radar is not the recorded one has no
+replay to send.
 
 `longitudinalActuatorDelay` is 0.5 s, Honda's, GM's and Hyundai's value. The maneuver report on
 route 21d103861daeed11/0000005f (2026-11-01) and four stock brake steps agree on the friction brake:
