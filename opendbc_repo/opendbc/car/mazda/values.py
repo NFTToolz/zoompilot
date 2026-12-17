@@ -44,6 +44,17 @@ class CarControllerParams:
   STEER_OVERRIDE_BP = [STEER_DRIVER_ALLOWANCE, 27]  # opposing driver torque, counts
   STEER_OVERRIDE_V = [1., 0.]                       # fraction of the command kept
   STEER_STEP = 1  # 100 Hz
+  # Torque Interceptor (MoreTorque TI1): the CAM_LKAS2 request mirrors the 0x243 command the panda
+  # has just validated, clipped to the envelope MoreTorque's fork ran (its gen1 STEER_MAX of 600).
+  # The panda enforces the mirror (mazda.h MAZDA_TI_STEER_MAX), so the TI never sees a torque the
+  # EPS checks did not pass.
+  TI_STEER_MAX = 600
+  # The TI request rises at most this much a frame (the 0x243's own STEER_DELTA_UP) and falls
+  # without limit, so a TI that starts running, or leaves RAMP_DOWN, mid-turn takes the torque in
+  # over ~0.6 s instead of in one frame. The panda enforces it (mazda.h MAZDA_TI_STEER_DELTA_UP).
+  TI_STEER_DELTA_UP = 10
+  # Fixed CAM_LKAS2.KEY the TI firmware expects (MoreTorque mazdacan.py).
+  TI_KEY = 3294744160
   # params.toml's tunes and the manual torque override are on upstream's STEER_MAX in request
   # counts. TUNE_STEER_MAX requested is gain x that delivered, the map's gain from 50 km/h (0.94)
   # where those single-number tunes are fitted; the speed-dep seeds carry the rest of the range.
@@ -206,6 +217,11 @@ class MazdaFlags(IntFlag):
   # The 2016-20 CX-9 radar's dialect bit; see TK80_RADAR_FW below.
   TK80_RADAR = 64
 
+  # MoreTorque Torque Interceptor (TI1) fitted between the column torque sensor and the EPS on a
+  # legacy-firmware EPS. Declared by the driver (MazdaTorqueInterceptor); the fingerprint cannot see it.
+  # 64 is TK80_RADAR here, so this differs from the 2026-12-02 develop port's value.
+  TORQUE_INTERCEPTOR = 128
+
 
 class MazdaSafetyFlags(IntFlag):
   LONG = 1
@@ -213,6 +229,18 @@ class MazdaSafetyFlags(IntFlag):
   # 4 was the legacy-firmware copy of this bit until 2026-10: do not reuse it, an older car side
   # may still send it.
   EPS_HW = 2
+  # Torque Interceptor: the panda puts bus 1 on the comma power (OBD) CAN where the TI sits, takes
+  # driver torque from TI_FEEDBACK and admits CAM_LKAS2 only as a mirror of the validated 0x243.
+  # Same bit value MoreTorque's fork used.
+  TORQUE_INTERCEPTOR = 8
+
+
+class TI_STATE:
+  # TI_FEEDBACK.STATE (MoreTorque values.py)
+  DISCOVER = 0
+  OFF = 1
+  DRIVER_OVER = 2
+  RUN = 3
 
 
 class WMI(StrEnum):
@@ -284,6 +312,8 @@ class CAR(Platforms):
 
 class LKAS_LIMITS:
   STEER_THRESHOLD = 15
+  # steeringPressed threshold on TI_FEEDBACK.TI_TORQUE_SENSOR (MoreTorque's value)
+  TI_STEER_THRESHOLD = 6
   DISABLE_SPEED = 45    # kph
   ENABLE_SPEED = 52     # kph
 

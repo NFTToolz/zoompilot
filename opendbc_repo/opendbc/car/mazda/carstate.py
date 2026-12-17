@@ -3,7 +3,7 @@ from opendbc.car import Bus, DT_CTRL, create_button_events, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.mazda.radar_session import RadarSessionManager
-from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaFlags
+from opendbc.car.mazda.values import DBC, LKAS_LIMITS, TI_STATE, CarControllerParams, MazdaFlags
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.mazda.mads import MadsCarState
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
@@ -110,6 +110,16 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.fsc_settled_frames = 0
     # The body ECU owns the standstill brake hold.
     self.body_hold = False
+
+    # Torque Interceptor (TI1): the driver's own torque comes from its TI_FEEDBACK, since the EPS's
+    # STEER_TORQUE_SENSOR reads the TI's injected torque as the driver's.
+    self.torque_interceptor = bool(CP.flags & MazdaFlags.TORQUE_INTERCEPTOR)
+    self.ti_state = TI_STATE.DISCOVER
+    self.ti_version = 0
+    self.ti_violation = 0
+    self.ti_error = 0
+    self.ti_ramp_down = False
+    self.ti_lkas_allowed = False
     # The DSC is braking for the cruise request, which holds the engine at fuel cut.
     self.friction_braking = False
 
@@ -165,6 +175,16 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       self.lkas_refused_frames >= STEER_REFUSED_ALERT_FRAMES and self.lkas_refused_ours and
       v_ego_raw >= CarControllerParams.STEER_REFUSED_ALERT_MIN_SPEED))
 
+  def update_torque_interceptor(self, ti) -> None:
+    """TI_FEEDBACK state: steering through the TI is allowed only while it runs and is not ramping down."""
+    self.ti_version = int(ti["VERSION_NUMBER"])
+    self.ti_state = int(ti["STATE"])  # DISCOVER = 0, OFF = 1, DRIVER_OVER = 2, RUN = 3
+    self.ti_violation = int(ti["VIOL"])  # 0 = no violation
+    self.ti_error = int(ti["ERROR"])  # 0 = no error
+    # RAMP_DOWN exists from TI version 2
+    self.ti_ramp_down = self.ti_version > 1 and ti["RAMP_DOWN"] == 1
+    self.ti_lkas_allowed = self.ti_state == TI_STATE.RUN and not self.ti_ramp_down
+
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -200,8 +220,13 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
                                                                       cp.vl["BLINK_INFO"]["RIGHT_BLINK"] == 1)
 
     ret.steeringAngleDeg = cp.vl["STEER"]["STEER_ANGLE"]
-    ret.steeringTorque = cp.vl["STEER_TORQUE"]["STEER_TORQUE_SENSOR"]
-    ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > LKAS_LIMITS.STEER_THRESHOLD, 5)
+    if self.torque_interceptor:
+      self.update_torque_interceptor(can_parsers[Bus.body].vl["TI_FEEDBACK"])
+      ret.steeringTorque = can_parsers[Bus.body].vl["TI_FEEDBACK"]["TI_TORQUE_SENSOR"]
+      ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > LKAS_LIMITS.TI_STEER_THRESHOLD, 5)
+    else:
+      ret.steeringTorque = cp.vl["STEER_TORQUE"]["STEER_TORQUE_SENSOR"]
+      ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > LKAS_LIMITS.STEER_THRESHOLD, 5)
 
     ret.steeringTorqueEps = cp.vl["STEER_TORQUE"]["STEER_TORQUE_MOTOR"]
     ret.steeringRateDeg = cp.vl["STEER_RATE"]["STEER_ANGLE_RATE"]
@@ -223,7 +248,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.lkas_track_state = cp.vl["STEER_RATE"]["LKAS_TRACK_STATE"] == 1
     # Count the torque requests the panda turned away; a refused zero carries nothing.
     self.lkas_rejected = sum(1 for v in can_parsers[Bus.loopback].vl_all["CAM_LKAS"]["LKAS_REQUEST"] if v != 0)
-    if not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
+    if self.torque_interceptor:
+      # The TI steers through the EPS's assist path, which has no speed floor: no LKAS speed gate.
+      self.lkas_allowed_speed = True
+    elif not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       # LKAS is enabled at 52kph going up and disabled at 45kph going down
       # wait for LKAS_BLOCK signal to clear when going up since it lags behind the speed sometimes
       if speed_kph > LKAS_LIMITS.ENABLE_SPEED and not lkas_blocked:
@@ -352,7 +380,11 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # Check if LKAS is disabled due to lack of driver torque when all other states indicate
     # it should be enabled (steer lockout). Don't warn until we actually get lkas active
     # and lose it again, i.e, after initial lkas activation
-    if not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
+    if self.torque_interceptor:
+      # The EPS's LKAS_BLOCK (speed floor, hands-off lockout) is a fault only while the TI is not
+      # running to steer through it (MoreTorque carstate.py).
+      ret.steerFaultTemporary = lkas_blocked and not self.ti_lkas_allowed
+    elif not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       ret.steerFaultTemporary = self.lkas_allowed_speed and lkas_blocked
     else:
       # The EPS's standby (TRACK_STATE) is never a fault: a stop, a driver override or the 3 s re-arm.
@@ -434,10 +466,15 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       ("CAM_EMPTY", float("nan")),
       ("CAM_PEDESTRIAN", float("nan")),
     ]
-    return {
+    parsers = {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, 2),
       # Our own 0x243 frames the panda refused, reported back with src = bus + 0xC0. Sporadic by
       # nature, so never part of canValid or canTimeout.
       Bus.loopback: CANParser(DBC[CP.carFingerprint][Bus.pt], [("CAM_LKAS", float("nan"))], 192),
     }
+    if CP.flags & MazdaFlags.TORQUE_INTERCEPTOR:
+      # The TI's feedback on bus 1 (the comma power CAN in TI mode). Required alive: a silent TI
+      # takes canValid with it, so openpilot will not steer on a TI it cannot hear.
+      parsers[Bus.body] = CANParser(DBC[CP.carFingerprint][Bus.pt], [("TI_FEEDBACK", 50)], 1)
+    return parsers

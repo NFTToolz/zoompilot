@@ -17,7 +17,7 @@ from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
 from opendbc.car.honda.values import HondaFlags
 from opendbc.car.hyundai.values import HyundaiFlags
-from opendbc.car.mazda.values import MazdaFlags
+from opendbc.car.mazda.values import MazdaFlags, MazdaSafetyFlags
 from opendbc.car.subaru.values import SubaruFlags
 from opendbc.car.toyota.values import ToyotaFlags
 from opendbc.car.volkswagen.values import VolkswagenFlags
@@ -220,3 +220,15 @@ def _initialize_mazda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
     if int(params_dict.get("MazdaTjaButton", 0)) == 1:
       CP_SP.flags |= MazdaFlagsSP.TJA_BUTTON.value
       CP_SP.safetyParam |= MazdaSafetyFlagsSP.TJA_BUTTON
+
+    # A MoreTorque Torque Interceptor (TI1) is invisible to the fingerprint, so the driver declares
+    # it. Only on a legacy-firmware EPS, the case it exists for. It is lateral only, so it pairs with
+    # openpilot longitudinal where the platform offers it (the 2016-20 CX-9 on its TK80 radar): the
+    # longitudinal frames stay on buses 0 and 2, the TI's on bus 1. The TI steers through the EPS's
+    # assist path, so the LKAS speed floor goes; the panda's TI mode
+    # (MazdaSafetyFlags.TORQUE_INTERCEPTOR) moves bus 1 to the comma power CAN where the TI sits.
+    torque_interceptor = int(params_dict.get("MazdaTorqueInterceptor", 0)) == 1
+    if torque_interceptor and CP.flags & MazdaFlags.LEGACY_FW_EPS:
+      CP.flags |= MazdaFlags.TORQUE_INTERCEPTOR.value
+      CP.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.TORQUE_INTERCEPTOR.value
+      CP.minSteerSpeed = 0.

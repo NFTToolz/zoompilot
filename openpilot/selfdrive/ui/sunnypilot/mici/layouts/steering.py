@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 from opendbc.car.structs import car
+from opendbc.car.mazda.values import MazdaFlags
 from opendbc.sunnypilot.car.interfaces import has_bsm
 from openpilot.selfdrive.ui.sunnypilot.mici.widgets.button import (
   BigButtonSP,
@@ -14,10 +15,13 @@ from openpilot.selfdrive.ui.sunnypilot.mici.widgets.button import (
   BigParamOption,
   speed_unit,
 )
+from openpilot.selfdrive.ui.mici.widgets.button import BigToggle
 from openpilot.system.ui.sunnypilot.lib.switch import Switch
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.selfdrive.car import mazda_torque_interceptor
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, get_mads_limited_brands
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AUTO_LANE_CHANGE_TIMER, AutoLaneChangeMode, is_auto_mode
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_change_smoothing import LEVEL_OFF, read_level
@@ -266,8 +270,26 @@ class SteeringLayoutMici(NavScroller):
     for item in self._tq_versions:
       item.set_enabled(ui_state.is_offroad)
       item.set_superseded(lambda: not self._enforce_torque)  # torque-tuned cars run v0 without it
+    # MoreTorque Torque Interceptor (TI1) on a 2016-2021 Mazda: the fingerprint cannot see it, so ask.
+    # card reads it at startup, so it only changes offroad.
+    # Stored in a file of its own, not a Params key (mazda_torque_interceptor.py).
+    self._ti_toggle = BigToggle(tr("torque interceptor"), "", initial_state=mazda_torque_interceptor.is_declared(),
+                                toggle_callback=self._declare_torque_interceptor,
+                                description=tr("A MoreTorque Torque Interceptor is fitted.\n" +
+                                               "Steers below 45 km/h and through the hands-off lockout.\n" +
+                                               "Turn on only if one is installed. Applies on the next drive."))
+    self._ti_toggle.set_enabled(ui_state.is_offroad)
+    self._ti_toggle.set_visible(self._torque_interceptor_applies)
     self._tq_view = self._torque_settings_btn.link_sub_panel([self._torque_toggle, self._jerk_aware_toggle,
-                                                              *self._tq_versions] + self._tq_items_rest)
+                                                              *self._tq_versions] + self._tq_items_rest + [self._ti_toggle])
+
+  def _declare_torque_interceptor(self, on: bool) -> None:
+    try:
+      mazda_torque_interceptor.declare(on)
+    except OSError:
+      cloudlog.exception("torque interceptor declaration not written")
+    # show what is stored, so a failed write never leaves the switch claiming otherwise
+    self._ti_toggle.set_checked(mazda_torque_interceptor.is_declared())
 
   def _update_state(self):
     super()._update_state()
@@ -351,6 +373,14 @@ class SteeringLayoutMici(NavScroller):
   @staticmethod
   def _is_mazda() -> bool:
     return ui_state.offroad_brand() == "mazda"
+
+  def _torque_interceptor_applies(self) -> bool:
+    """The TI switch shows on a legacy-firmware Mazda EPS, the only one card applies it to, and
+    whenever it is on, so it can always be turned off."""
+    if not self._is_mazda():
+      return False
+    legacy_eps = ui_state.CP is not None and bool(ui_state.CP.flags & MazdaFlags.LEGACY_FW_EPS)
+    return legacy_eps or self._ti_toggle._checked
 
   def _bsm_delay_on(self, alc_val: int) -> bool:
     """The BSM delay is stored on and applies: an auto mode on a car with BSM."""

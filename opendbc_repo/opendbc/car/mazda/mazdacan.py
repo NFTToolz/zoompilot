@@ -154,6 +154,31 @@ def create_steering_control(packer, CP, frame, apply_torque, lkas):
   return packer.make_can_msg("CAM_LKAS", 0, values)
 
 
+def ti_request(apply_torque: int) -> int:
+  """The Torque Interceptor's request: the 0x243 command, clipped to TI_STEER_MAX."""
+  return max(-CarControllerParams.TI_STEER_MAX, min(CarControllerParams.TI_STEER_MAX, int(apply_torque)))
+
+
+def ti_rate_limit(target: int, last: int) -> int:
+  """Rise by at most TI_STEER_DELTA_UP over the last TI request, fall at once. Between zero and
+  target whenever last is, so it never exceeds the 0x243 it follows."""
+  up = CarControllerParams.TI_STEER_DELTA_UP
+  return max(min(last, 0) - up, min(max(last, 0) + up, target))
+
+
+def create_ti_steering_control(packer, apply_torque):
+  # CAM_LKAS2 on bus 1, which the panda puts on the comma power (OBD) CAN in TI mode. The TI checks
+  # CHKSUM == LKAS_REQUEST and the fixed KEY (MoreTorque mazdacan.py); the panda admits only the
+  # mirror of the 0x243 it validated just before (mazda.h).
+  request = ti_request(apply_torque)
+  values = {
+    "LKAS_REQUEST": request,
+    "CHKSUM": request,
+    "KEY": CarControllerParams.TI_KEY,
+  }
+  return packer.make_can_msg("CAM_LKAS2", 1, values)
+
+
 def create_alert_command(packer, cam_msg: dict, ldw: bool, steer_required: bool):
   # Preserve camera LKAS state. Keep TJA modes clear because its state machine does not own
   # the injected steering command.

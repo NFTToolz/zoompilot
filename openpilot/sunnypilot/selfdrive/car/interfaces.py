@@ -10,6 +10,7 @@ from opendbc.car import structs
 from opendbc.car.interfaces import CarInterfaceBase
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.selfdrive.car import mazda_torque_interceptor
 from openpilot.sunnypilot.selfdrive.car.mazda_torque_seed import seed_mazda_torque_defaults
 from openpilot.sunnypilot.selfdrive.controls.lib.nnlc.helpers import get_nn_model_path
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers import set_speed_limit_assist_availability
@@ -133,4 +134,6 @@ def initialize_params(params) -> list[dict[str, Any]]:
     "ToyotaTSS2Smooth",
   ])
 
-  return [{k: params.get(k, return_default=True)} for k in keys]
+  # The Torque Interceptor declaration is not a Params key: the prebuilt's key list is compiled into
+  # libparams_c.so, so it lives in a file of its own (mazda_torque_interceptor.py).
+  return [{k: params.get(k, return_default=True)} for k in keys] + [mazda_torque_interceptor.params_entry()]

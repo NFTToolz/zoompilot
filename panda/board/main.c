@@ -27,6 +27,9 @@
 // ****************************** safety mode ******************************
 
 // this is the only way to leave silent mode
+// Must match opendbc's mazda.h MAZDA_PARAM_TORQUE_INTERCEPTOR and values.py MazdaSafetyFlags.TORQUE_INTERCEPTOR.
+#define MAZDA_PARAM_TORQUE_INTERCEPTOR_PANDA 8U
+
 void set_safety_mode(uint16_t mode, uint16_t param) {
   uint16_t mode_copy = mode;
   if ((faults & PERMANENT_FAULTS) != 0U) {
@@ -65,6 +68,19 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
       // TODO: rewrite using hardware queues rather than fifo to cancel specific messages
       can_clear_send(CANIF_FROM_CAN_NUM(1), 1);
       if (param == 0U) {
+        current_board->set_can_mode(CAN_MODE_OBD_CAN2);
+      } else {
+        current_board->set_can_mode(CAN_MODE_NORMAL);
+      }
+      can_silent = false;
+      break;
+    case SAFETY_MAZDA:
+      set_intercept_relay(true, false);
+      heartbeat_counter = 0U;
+      heartbeat_lost = false;
+      // Torque Interceptor (opendbc mazda.h MAZDA_PARAM_TORQUE_INTERCEPTOR): the TI sits on the comma
+      // power (OBD) CAN, so bus 1 is muxed there instead of the harness's CAN1, as MoreTorque's panda did.
+      if ((param & MAZDA_PARAM_TORQUE_INTERCEPTOR_PANDA) != 0U) {
         current_board->set_can_mode(CAN_MODE_OBD_CAN2);
       } else {
         current_board->set_can_mode(CAN_MODE_NORMAL);

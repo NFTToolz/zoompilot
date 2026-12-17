@@ -1161,6 +1161,13 @@ class SafetyTest(SafetyTestBase):
             # the Mazda modes share the steering, HUD and button messages
             if attr.startswith('TestMazda') and current_test.startswith('TestMazda'):
               tx = list(filter(lambda m: m[0] not in [0x243, 0x440, 0x09d], tx))
+              # the longitudinal modes share the radar's replacement frames on buses 0 and 2; the TI's
+              # request on bus 1 is still checked against the mode without the TI
+              if 'Long' in attr and 'Long' in current_test:
+                tx = list(filter(lambda m: m[1] == 1, tx))
+              # the Torque Interceptor modes share its request
+              if 'TorqueInterceptor' in attr and 'TorqueInterceptor' in current_test:
+                tx = list(filter(lambda m: m[0] != 0x249, tx))
 
             # Volkswagen MQB longitudinal actuating message overlaps with the Subaru lateral actuating message
             if attr == 'TestVolkswagenMqbLongSafety' and current_test.startswith('TestSubaru'):

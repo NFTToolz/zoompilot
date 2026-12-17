@@ -71,6 +71,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                                           STEER_DRIVER_ALLOWANCE=self.params.STEER_DRIVER_ALLOWANCE,
                                           STEER_DRIVER_FACTOR=self.params.STEER_DRIVER_FACTOR,
                                           STEER_DRIVER_MULTIPLIER=self.params.STEER_DRIVER_MULTIPLIER)
+    self.torque_interceptor = bool(CP.flags & MazdaFlags.TORQUE_INTERCEPTOR)
+    self.ti_torque_last = 0
     self.g46l = bool(CP.flags & MazdaFlags.G46L_RADAR)
     self.tk80 = bool(CP.flags & MazdaFlags.TK80_RADAR)
     self.apply_torque_last = 0
@@ -109,6 +111,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       # docs/zoompilot/mazda-lateral.md, "LKAS_FAULT".
       self.apply_torque_last = 0
       self.command_last = 0.
+      # the panda refused that frame's TI request too and restarts the TI's ramp from zero
+      self.ti_torque_last = 0
 
     speed_kph = CS.eps_speed * CV.MS_TO_KPH
     fade = self.fade.update(not CS.lkas_blocked)
@@ -178,6 +182,13 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     # send steering command
     can_sends.append(mazdacan.create_steering_control(self.packer, self.CP,
                                                       self.frame, apply_torque, CS.cam_lkas))
+    # The Torque Interceptor's request follows the 0x243 in the same batch: the panda admits it only
+    # within the 0x243 it has just validated and rate-limited against the last request. Zero unless
+    # the TI reports it is running, and ramped back in when it starts running again.
+    if self.torque_interceptor:
+      ti_target = mazdacan.ti_request(apply_torque) if CS.ti_lkas_allowed else 0
+      self.ti_torque_last = mazdacan.ti_rate_limit(ti_target, self.ti_torque_last)
+      can_sends.append(mazdacan.create_ti_steering_control(self.packer, self.ti_torque_last))
 
     # Suppress ICBM while cancel/resume is active or the MRCC cleanup owns CRZ_BTNS:
     # the wheel's press pattern owns the counter stream until release.

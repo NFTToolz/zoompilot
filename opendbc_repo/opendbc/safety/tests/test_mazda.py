@@ -276,6 +276,175 @@ class TestMazdaEpsSafety(TestMazdaSafety):
         self._set_prev_torque(800)
         self.assertFalse(self._tx(self._torque_cmd_msg(801)))
 
+
+class TestMazdaTorqueInterceptorSafety(TestMazdaEpsSafety):
+  """A MoreTorque Torque Interceptor on a legacy-firmware EPS. The driver's torque comes from the TI's
+  own TI_FEEDBACK on bus 1 (the EPS's sensor reads the injected torque as the driver's), so every
+  inherited driver-torque test runs on that source; and CAM_LKAS2 is admitted only within the 0x243
+  the panda validated just before it (same sign, no larger, clipped to the TI envelope) and rising by
+  at most TI_STEER_DELTA_UP over the last request the TI was given."""
+
+  TX_MSGS = [[0x243, 0], [0x09d, 0], [0x440, 0], [0x249, 1]]
+  SAFETY_PARAM = MazdaSafetyFlags.EPS_HW | MazdaSafetyFlags.TORQUE_INTERCEPTOR
+
+  def _torque_driver_msg(self, torque):
+    return self.packer.make_can_msg_safety("TI_FEEDBACK", 1, {"TI_TORQUE_SENSOR": torque})
+
+  def _ti_msg(self, torque, chksum=None, key=CarControllerParams.TI_KEY):
+    values = {"LKAS_REQUEST": torque, "CHKSUM": torque if chksum is None else chksum, "KEY": key}
+    return self.packer.make_can_msg_safety("CAM_LKAS2", 1, values)
+
+  def _engage(self, prev_torque=0, controls_allowed=True):
+    self.safety.set_controls_allowed(controls_allowed)
+    self._reset_torque_driver_measurement(0)
+    self._set_prev_torque(prev_torque)
+    # a zero request is always admitted and leaves the TI at zero
+    self.assertTrue(self._tx(self._ti_msg(0)))
+
+  def test_ti_mirrors_the_validated_command(self):
+    for t in (-CarControllerParams.STEER_DELTA_UP, -1, 1, CarControllerParams.STEER_DELTA_UP):
+      with self.subTest(t=t):
+        self._engage()
+        self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+        self.assertTrue(self._tx(self._ti_msg(t)))
+        # one 0x243 entitles one request: a second copy of a nonzero torque is refused
+        self.assertFalse(self._tx(self._ti_msg(t)))
+        self.assertTrue(self._tx(self._ti_msg(0)))
+
+  def test_ti_beyond_the_command_refused(self):
+    # larger than the validated 0x243, or the other way, is refused
+    for t in (-5, 5):
+      for other in (2 * t, t + (1 if t > 0 else -1), -t, -1 if t > 0 else 1):
+        with self.subTest(t=t, other=other):
+          self._engage()
+          self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+          self.assertFalse(self._tx(self._ti_msg(other)))
+
+  def test_ti_within_the_command_admitted(self):
+    # the TI's own ramp runs below the 0x243: any request between zero and it passes
+    for t in (-5, 5):
+      for within in range(min(0, t), max(0, t) + 1):
+        with self.subTest(t=t, within=within):
+          self._engage()
+          self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+          self.assertTrue(self._tx(self._ti_msg(within)))
+
+  def test_ti_rise_is_rate_limited(self):
+    # the 0x243 already at 300 when the TI starts running: the TI may not jump there
+    up = CarControllerParams.TI_STEER_DELTA_UP
+    for sign in (1, -1):
+      with self.subTest(sign=sign):
+        self._engage(prev_torque=300 * sign)
+        self.assertTrue(self._tx(self._torque_cmd_msg(300 * sign)))
+        self.assertFalse(self._tx(self._ti_msg(300 * sign)))
+        self._engage(prev_torque=300 * sign)
+        self.assertTrue(self._tx(self._torque_cmd_msg(300 * sign)))
+        self.assertFalse(self._tx(self._ti_msg((up + 1) * sign)))
+        self._engage(prev_torque=300 * sign)
+        for step in range(1, 31):
+          self.assertTrue(self._tx(self._torque_cmd_msg(300 * sign)))
+          self.assertTrue(self._tx(self._ti_msg(step * up * sign)), f"step {step}")
+        self.assertTrue(self._tx(self._torque_cmd_msg(300 * sign)))
+        self.assertTrue(self._tx(self._ti_msg(300 * sign)))
+
+  def test_ti_fall_is_immediate(self):
+    # releasing torque is never held back: straight to zero, or across it by one step
+    up = CarControllerParams.TI_STEER_DELTA_UP
+    self._engage(prev_torque=100)
+    for step in range(1, 11):
+      self.assertTrue(self._tx(self._torque_cmd_msg(100)))
+      self.assertTrue(self._tx(self._ti_msg(step * up)))
+    self._set_prev_torque(0)
+    self.assertTrue(self._tx(self._torque_cmd_msg(0)))
+    self.assertTrue(self._tx(self._ti_msg(0)))
+    # and from 100 to the other side: only one step past zero
+    self._engage(prev_torque=100)
+    for step in range(1, 11):
+      self.assertTrue(self._tx(self._torque_cmd_msg(100)))
+      self.assertTrue(self._tx(self._ti_msg(step * up)))
+    self._set_prev_torque(-up)
+    self.assertTrue(self._tx(self._torque_cmd_msg(-up)))
+    self.assertTrue(self._tx(self._ti_msg(-up)))
+
+  def test_ti_refused_request_restarts_the_ramp(self):
+    # a refused request gives the TI nothing new, and the next one counts from zero
+    up = CarControllerParams.TI_STEER_DELTA_UP
+    self._engage(prev_torque=100)
+    for step in range(1, 6):
+      self.assertTrue(self._tx(self._torque_cmd_msg(100)))
+      self.assertTrue(self._tx(self._ti_msg(step * up)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(100)))
+    self.assertFalse(self._tx(self._ti_msg(50, chksum=0)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(100)))
+    self.assertFalse(self._tx(self._ti_msg(2 * up)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(100)))
+    self.assertTrue(self._tx(self._ti_msg(up)))
+
+  def test_ti_clipped_to_its_envelope(self):
+    ti_max = CarControllerParams.TI_STEER_MAX
+    for t in (ti_max + 100, -(ti_max + 100)):
+      with self.subTest(t=t):
+        self._engage(prev_torque=t)
+        self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+        self.assertFalse(self._tx(self._ti_msg(t)))
+        self._engage(prev_torque=t)
+        up = CarControllerParams.TI_STEER_DELTA_UP
+        sign = 1 if t > 0 else -1
+        for step in range(1, ti_max // up + 1):
+          self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+          self.assertTrue(self._tx(self._ti_msg(step * up * sign)))
+        self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+        self.assertFalse(self._tx(self._ti_msg((ti_max + up) * sign)))
+
+  def test_ti_nothing_after_a_refused_command(self):
+    # controls not allowed: the 0x243 is refused, so only a zero request may follow
+    self._engage(controls_allowed=False)
+    self.assertFalse(self._tx(self._torque_cmd_msg(5)))
+    self.assertFalse(self._tx(self._ti_msg(5)))
+    self.assertTrue(self._tx(self._ti_msg(0)))
+    # a rate violation is refused too
+    self._engage()
+    self.assertFalse(self._tx(self._torque_cmd_msg(CarControllerParams.STEER_DELTA_UP + 1)))
+    self.assertFalse(self._tx(self._ti_msg(CarControllerParams.STEER_DELTA_UP + 1)))
+
+  def test_ti_no_entitlement_without_a_command(self):
+    self._engage()
+    self.assertFalse(self._tx(self._ti_msg(5)))
+    self.assertTrue(self._tx(self._ti_msg(0)))
+
+  def test_ti_checksum_and_key(self):
+    for kwargs in ({"chksum": 6}, {"chksum": 0}, {"key": 0}, {"key": CarControllerParams.TI_KEY + 1}):
+      with self.subTest(**kwargs):
+        self._engage()
+        self.assertTrue(self._tx(self._torque_cmd_msg(5)))
+        self.assertFalse(self._tx(self._ti_msg(5, **kwargs)))
+
+  def test_ti_request_needs_the_bit(self):
+    # without the TI bit CAM_LKAS2 is not admitted, with or without openpilot longitudinal
+    for param in (MazdaSafetyFlags.EPS_HW, MazdaSafetyFlags.LONG | MazdaSafetyFlags.EPS_HW):
+      with self.subTest(param=param):
+        self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, param)
+        self.safety.init_tests()
+        self.safety.set_controls_allowed(True)
+        self._reset_torque_driver_measurement(0)
+        self._set_prev_torque(0)
+        self.assertTrue(self._tx(self._torque_cmd_msg(5)))
+        self.assertFalse(self._tx(self._ti_msg(5)))
+        self.assertFalse(self._tx(self._ti_msg(0)))
+
+  def test_eps_sensor_is_not_the_driver(self):
+    # the EPS's STEER_TORQUE_SENSOR carries the TI's injected torque: it must not limit openpilot
+    self._engage()
+    for _ in range(6):
+      self._rx(self.packer.make_can_msg_safety("STEER_TORQUE", 0, {"STEER_TORQUE_SENSOR": -80}))
+    self.assertTrue(self._tx(self._torque_cmd_msg(CarControllerParams.STEER_DELTA_UP)))
+    # while the TI's own measurement of an opposing driver does
+    self._engage(prev_torque=CarControllerParams.EPS_STEER_MAX)
+    for _ in range(6):
+      self._rx(self._torque_driver_msg(-80))
+    self.assertFalse(self._tx(self._torque_cmd_msg(CarControllerParams.EPS_STEER_MAX)))
+
+
 class TestMazdaLongitudinalSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafetyTest):
   """LONG always travels with the EPS bit."""
 
@@ -890,6 +1059,20 @@ class TestMazdaMrccOffCleanup(MazdaTjaButtonBase):
     self.safety.safety_rx_hook(self._crz_ctrl(True))
     msg = self.packer.make_can_msg_safety("CRZ_BTNS", 0, {"TJA_BUTTON": 1})
     self.assertFalse(self.safety.safety_tx_hook(msg))
+
+
+class TestMazdaTorqueInterceptorLongSafety(TestMazdaTorqueInterceptorSafety, TestMazdaLongitudinalSafety):
+  """The owner's car: openpilot longitudinal on the 2016-20 CX-9's TK80 radar and a Torque Interceptor
+  on its legacy-firmware EPS. Every longitudinal and every TI test runs with both bits set: the
+  longitudinal frames on buses 0 and 2, and CAM_LKAS2 on bus 1 only as the validated 0x243's mirror."""
+
+  TX_MSGS = TestMazdaLongitudinalSafety.TX_MSGS + [[0x249, 1]]
+  SAFETY_PARAM = MazdaSafetyFlags.LONG | MazdaSafetyFlags.EPS_HW | MazdaSafetyFlags.TORQUE_INTERCEPTOR
+
+  def test_ti_feedback_is_required_alive(self):
+    # a silent TI fails the rx checks: no steering on a TI the panda cannot hear
+    checked = [(m.addr, m.bus) for _, m, _ in self._rx_check_builders()]
+    self.assertIn((0x24a, 1), checked)
 
 
 if __name__ == "__main__":

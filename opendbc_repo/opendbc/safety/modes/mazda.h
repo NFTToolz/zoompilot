@@ -26,14 +26,28 @@
 #define MAZDA_STEER_TORQUE  0x240U
 #define MAZDA_ENGINE_DATA   0x202U
 #define MAZDA_PEDALS        0x165U
+// MoreTorque Torque Interceptor (TI1), both on bus 1 (the comma power CAN in TI mode)
+#define MAZDA_TI_LKAS       0x249U  // CAM_LKAS2: the TI's torque request
+#define MAZDA_TI_FEEDBACK   0x24aU  // TI_FEEDBACK: the driver's own torque, as the TI measures it
+// the fixed CAM_LKAS2.KEY the TI expects (values.py CarControllerParams.TI_KEY)
+#define MAZDA_TI_KEY        0xc461ce60U
+// the TI request is the validated 0x243 command clipped to this (values.py CarControllerParams.TI_STEER_MAX)
+#define MAZDA_TI_STEER_MAX  600
+// the TI request rises at most this much a frame over the last one admitted (values.py
+// CarControllerParams.TI_STEER_DELTA_UP), and falls without limit
+#define MAZDA_TI_STEER_DELTA_UP 10
 
 // CAN bus numbers
 #define MAZDA_MAIN 0
+#define MAZDA_AUX  1
 #define MAZDA_CAM  2
 
 #define MAZDA_PARAM_LONGITUDINAL 1U
 // The measured gen1 EPS envelope; the interface sets it on every Mazda it admits.
 #define MAZDA_PARAM_EPS_HW 2U
+// A Torque Interceptor is fitted (values.py MazdaSafetyFlags.TORQUE_INTERCEPTOR). The panda's main.c
+// puts bus 1 on the comma power CAN for it.
+#define MAZDA_PARAM_TORQUE_INTERCEPTOR 8U
 
 // Keep SET/RES intent fresh until PEDALS reports engagement.
 #define MAZDA_ENGAGE_BTN_WINDOW 10U
@@ -96,9 +110,16 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
     safety.vehicle_moving = speed > 10U;  // moving when speed > 0.1 kph
   }
 
-  if (msg_matches(msg, MAZDA_STEER_TORQUE, MAZDA_MAIN)) {
+  // With a Torque Interceptor the EPS's STEER_TORQUE_SENSOR includes the TI's injected torque, so
+  // the driver's own torque is the TI's measurement, on the same scale.
+  if (!safety_setup.mazda_torque_interceptor && msg_matches(msg, MAZDA_STEER_TORQUE, MAZDA_MAIN)) {
     int torque_driver_new = (int)msg->data[0] - 127;
     // update array of samples
+    update_sample(&safety.torque_driver, torque_driver_new);
+  }
+
+  if (safety_setup.mazda_torque_interceptor && msg_matches(msg, MAZDA_TI_FEEDBACK, MAZDA_AUX)) {
+    int torque_driver_new = (int)msg->data[0] - 127;
     update_sample(&safety.torque_driver, torque_driver_new);
   }
 
@@ -266,6 +287,35 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
     tx = false;
   }
 
+  // The 0x243 just decided entitles exactly one TI request: its own torque, clipped to the TI
+  // envelope, or nothing if it was refused.
+  if (msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {
+    int lkas_torque = from_offset(GET_BYTES_BE(msg, 0, 2) & 0xFFFU, 2048);
+    lkas_torque = safety_max_int(safety_min_int(lkas_torque, MAZDA_TI_STEER_MAX), -MAZDA_TI_STEER_MAX);
+    safety.mazda_ti_torque = tx ? lkas_torque : 0;
+  }
+
+  // CAM_LKAS2 only ever lies between zero and the 0x243 validated just before it, with CHKSUM
+  // equal to the request and the fixed KEY, so the TI never sees a torque the EPS envelope, the
+  // driver-torque limits and the controls checks above did not pass. It also rises by at most
+  // MAZDA_TI_STEER_DELTA_UP over the last request the TI was given, so a TI that starts running
+  // mid-turn is not handed the 0x243's torque in one frame.
+  if (msg_matches(msg, MAZDA_TI_LKAS, MAZDA_AUX)) {
+    int ti_request = from_offset(GET_BYTES_BE(msg, 0, 2) & 0xFFFU, 2048);
+    int ti_check = from_offset(GET_BYTES_BE(msg, 2, 2) & 0xFFFU, 2048);
+    bool key_valid = GET_BYTES_BE(msg, 4, 4) == MAZDA_TI_KEY;
+    int ti_mirror = safety.mazda_ti_torque;
+    bool within = (ti_request >= safety_min_int(ti_mirror, 0)) && (ti_request <= safety_max_int(ti_mirror, 0));
+    int ti_last = safety.mazda_ti_last;
+    bool rate_ok = (ti_request >= (safety_min_int(ti_last, 0) - MAZDA_TI_STEER_DELTA_UP)) &&
+                   (ti_request <= (safety_max_int(ti_last, 0) + MAZDA_TI_STEER_DELTA_UP));
+    if (!safety_setup.mazda_torque_interceptor || !key_valid || (ti_check != ti_request) || !within || !rate_ok) {
+      tx = false;
+    }
+    safety.mazda_ti_last = tx ? ti_request : 0;
+    safety.mazda_ti_torque = 0;
+  }
+
   // longitudinal replaces the radar's frames on both sides of the harness: MAZDA_LONG_TX_MSGS
   // admits them on the main and the camera bus only, and the same checks apply on both
   if (safety_setup.mazda_longitudinal && (msg->addr == MAZDA_CRZ_INFO)) {
@@ -360,6 +410,14 @@ static safety_config mazda_init(uint16_t param) {
     {MAZDA_LKAS_HUD, 0, 8, .check_relay = true, .disable_static_blocking = true},
   };
 
+  // The TI's request goes out on bus 1, the comma power CAN, which has no relay.
+  static const CanMsg MAZDA_TI_TX_MSGS[] = {
+    {MAZDA_LKAS, 0, 8, .check_relay = true, .disable_static_blocking = true},
+    {MAZDA_CRZ_BTNS, 0, 8, .check_relay = false},
+    {MAZDA_LKAS_HUD, 0, 8, .check_relay = true, .disable_static_blocking = true},
+    {MAZDA_TI_LKAS, MAZDA_AUX, 8, .check_relay = false},
+  };
+
 // Replaced-radar addresses omit relay checks because the radar remains live during boot and
 // hand-back. carstate enforces single ownership instead.
   static const CanMsg MAZDA_LONG_TX_MSGS[] = {
@@ -387,12 +445,50 @@ static safety_config mazda_init(uint16_t param) {
     {MAZDA_RADAR_TRACK_6, MAZDA_CAM, 8, .check_relay = false},
   };
 
+  // Longitudinal with a Torque Interceptor: the longitudinal frames above plus the TI's request on
+  // bus 1, the comma power CAN, which has no relay.
+  static const CanMsg MAZDA_LONG_TI_TX_MSGS[] = {
+    {MAZDA_LKAS, 0, 8, .check_relay = true, .disable_static_blocking = true},
+    {MAZDA_CRZ_BTNS, 0, 8, .check_relay = false},
+    {MAZDA_LKAS_HUD, 0, 8, .check_relay = true, .disable_static_blocking = true},
+    {MAZDA_CRZ_INFO, 0, 8, .check_relay = false},
+    {MAZDA_CRZ_CTRL, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_STATIC, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_1, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_2, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_3, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_4, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_5, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_6, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_UDS, 0, 8, .check_relay = false},
+    {MAZDA_CRZ_INFO, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_CRZ_CTRL, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_STATIC, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_1, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_2, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_3, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_4, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_5, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_6, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_TI_LKAS, MAZDA_AUX, 8, .check_relay = false},
+  };
+
   static const RxCheck mazda_rx_checks[] = {
     {.msg = {{MAZDA_CRZ_CTRL,     0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{MAZDA_CRZ_BTNS,     0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{MAZDA_STEER_TORQUE, 0, 8, 83U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{MAZDA_ENGINE_DATA,  0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+  };
+
+  // A silent TI makes the rx checks fail: no steering on a TI the panda cannot hear.
+  static const RxCheck mazda_ti_rx_checks[] = {
+    {.msg = {{MAZDA_CRZ_CTRL,     0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_CRZ_BTNS,     0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_STEER_TORQUE, 0, 8, 83U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_ENGINE_DATA,  0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_TI_FEEDBACK,  MAZDA_AUX, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
   // CRZ_CTRL intentionally disappears after radar teardown.
@@ -403,12 +499,32 @@ static safety_config mazda_init(uint16_t param) {
     {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
+  // Longitudinal with a Torque Interceptor: a silent TI fails the rx checks here too.
+  static const RxCheck mazda_long_ti_rx_checks[] = {
+    {.msg = {{MAZDA_CRZ_BTNS,     0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_STEER_TORQUE, 0, 8, 83U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_ENGINE_DATA,  0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_TI_FEEDBACK,  MAZDA_AUX, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+  };
+
   safety_setup.mazda_longitudinal = GET_FLAG(param, MAZDA_PARAM_LONGITUDINAL);
   safety_setup.mazda_eps_hw = GET_FLAG(param, MAZDA_PARAM_EPS_HW);
   safety_setup.mazda_tja_button = GET_FLAG(safety_setup.current_safety_param_sp, MAZDA_PARAM_SP_TJA_BUTTON);
+  // The TI is lateral only, so it pairs with openpilot longitudinal (the 2016-20 CX-9 on its TK80 radar).
+  safety_setup.mazda_torque_interceptor = GET_FLAG(param, MAZDA_PARAM_TORQUE_INTERCEPTOR);
 
-  return safety_setup.mazda_longitudinal ? BUILD_SAFETY_CFG(mazda_long_rx_checks, MAZDA_LONG_TX_MSGS) :
-                              BUILD_SAFETY_CFG(mazda_rx_checks, MAZDA_TX_MSGS);
+  safety_config ret;
+  if (safety_setup.mazda_longitudinal && safety_setup.mazda_torque_interceptor) {
+    ret = BUILD_SAFETY_CFG(mazda_long_ti_rx_checks, MAZDA_LONG_TI_TX_MSGS);
+  } else if (safety_setup.mazda_longitudinal) {
+    ret = BUILD_SAFETY_CFG(mazda_long_rx_checks, MAZDA_LONG_TX_MSGS);
+  } else if (safety_setup.mazda_torque_interceptor) {
+    ret = BUILD_SAFETY_CFG(mazda_ti_rx_checks, MAZDA_TI_TX_MSGS);
+  } else {
+    ret = BUILD_SAFETY_CFG(mazda_rx_checks, MAZDA_TX_MSGS);
+  }
+  return ret;
 }
 
 static const safety_hooks mazda_hooks = {

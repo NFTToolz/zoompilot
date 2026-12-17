@@ -368,6 +368,8 @@ typedef struct {
   bool mazda_acc_armed;               // live cruise arming from PEDALS, both longitudinal modes (carstate mrcc_armed_raw)
   uint32_t mazda_engage_btn_frames;   // CRZ_BTNS frames since the last SET/RES press
   uint32_t mazda_main_off_samples;    // PEDALS samples with both cruise bits low
+  int mazda_ti_torque;                // Torque Interceptor: the TI request the last 0x243 entitles (0 if it was refused)
+  int mazda_ti_last;                  // Torque Interceptor: the last request the TI was given (0 after a refusal)
 } SafetyState;
 
 typedef struct {
@@ -440,6 +442,7 @@ typedef struct {
   bool mazda_longitudinal;
   bool mazda_tja_button;  // declared by the driver: the TJA button owns lateral and MRCC no longer drives the main edge
   bool mazda_eps_hw;
+  bool mazda_torque_interceptor;  // MoreTorque TI1: driver torque from TI_FEEDBACK, CAM_LKAS2 mirrors the validated 0x243
 } SafetySetup;
 
 typedef struct {
