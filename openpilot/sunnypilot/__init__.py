@@ -5,7 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
-from enum import IntEnum
+from enum import Enum, IntEnum
 import hashlib
 
 PARAMS_UPDATE_PERIOD = 3  # seconds
@@ -27,6 +27,12 @@ class IntEnumBase(IntEnum):
   @classmethod
   def max(cls):
     return max(cls)
+
+
+def param_value(value):
+  """The value to hand Params.put: an enum member goes in as the plain value behind it.
+  put() picks its cast by exact type, so a Policy or OffsetType member raises TypeError."""
+  return value.value if isinstance(value, Enum) else value
 
 
 def get_sanitize_int_param(key: str, min_val: int, max_val: int, params) -> int:

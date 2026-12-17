@@ -14,6 +14,7 @@ import raylib_nb as rl
 
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiParamToggle, BigMultiToggle, BigParamControl, BigToggle
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.sunnypilot import param_value
 from openpilot.system.ui.lib.application import FontWeight, TextAlignmentVertical, gui_app
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -327,7 +328,7 @@ class BigMultiParamToggleSP(SupersededPill, BigMultiParamToggle):
     self._store(self._options.index(self.value))
 
   def _store(self, idx: int):
-    self._params.put(self._param, self._values[idx] if self._values is not None else idx, block=True)
+    self._params.put(self._param, param_value(self._values[idx]) if self._values is not None else idx, block=True)
 
   def _select_skipping(self, mouse_pos, blocked: set[int]):
     BigToggle._handle_mouse_release(self, mouse_pos)
